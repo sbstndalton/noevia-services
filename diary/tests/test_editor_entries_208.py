@@ -161,3 +161,20 @@ def test_today_and_search_readers_see_editor_entries(tmp_path):
     if ret.vec_available:
         hits = ret.search("kayaking on the river", top_k=3, min_score=0.0)
         assert hits and hits[0]["day"] == "2026-12-01"
+
+
+def test_read_month_text_empty_daily_vault_returns_empty(tmp_path):
+    """Review B1: an empty month in a daily-layout vault must return "" (no NameError / 500)."""
+    store, _backend = _make_store(tmp_path, entry_layout="daily")
+    assert store.read_month_text(2026, 11) == ""
+
+
+def test_read_month_text_failed_entries_listing_returns_empty(tmp_path):
+    """Review B1: a failing Entries/ listing in a daily-layout vault must degrade to "" like main."""
+    store, backend = _make_store(tmp_path, entry_layout="daily")
+
+    def boom(_remote_dir):
+        raise OSError("listing failed")
+
+    backend.list_dir = boom
+    assert store.read_month_text(2026, 11) == ""

@@ -548,7 +548,6 @@ class CorpusStore:
         """
         docs = self.discover_documents(year=year, month=month)
         if not docs:
-            parse("")
             return ""
         texts = self._read_many([doc.path for doc in docs])
 
@@ -1122,7 +1121,6 @@ class CorpusStore:
         header = fmt.canonical_day_header(day)
         sections: List[str] = []
         seen_keys = set()
-        parsed_any = False
 
         for doc, raw in zip(docs, texts):
             if isinstance(raw, Exception):
@@ -1130,7 +1128,6 @@ class CorpusStore:
                 continue
             if not raw:
                 continue
-            parsed_any = True
             parsed = parse(raw)
             matched_canonical = False
             for d in parsed.days:
@@ -1163,8 +1160,6 @@ class CorpusStore:
                     seen_keys.add(key)
                     sections.append(rendered)
 
-        if not parsed_any:
-            parse("")
         text = "\n\n".join(sections).strip()
         if max_chars and len(text) > max_chars:
             text = "(earlier exchanges today truncated)\n…" + text[-max_chars:]
