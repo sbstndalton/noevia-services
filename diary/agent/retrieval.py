@@ -199,6 +199,13 @@ class Retriever:
         the result in one short transaction.
         """
         rows = self._parse_chunks(month_text)
+        if not rows and month_text and month_text.strip():
+            from .corpus_store import parse_editor_filename
+            editor_day = parse_editor_filename(Path(file_name).name)
+            if editor_day is not None:
+                body = month_text.strip()
+                chunk_text = f"[{editor_day.isoformat()}] {body}"
+                rows = [(editor_day.isoformat(), "Entry", chunk_text, self._hash(chunk_text))]
         target, slot = self._active_slot()
         with self._lock:
             indexed = self._indexed(file_name, target)
