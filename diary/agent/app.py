@@ -1288,17 +1288,24 @@ def _reindex_today(st: AppState, day) -> None:
         uid = getattr(st, "tenant_id", None)
         if st.store.closed or (uid and _tenant_deleted(uid)):
             return
-        document = st.store.document_path(day)
-        text, _ = st.store.backend.get_text(document)
-        plan = st.retrieval.prepare_reindex(document, text)
-        with st.store._write_lock:
-            if st.store.closed or (uid and _tenant_deleted(uid)):
-                return
-            current, _ = st.store.backend.get_text(document)
-            if current != text:
-                log.info("background reindex skipped: the document changed while it was being embedded")
-                return
-            st.retrieval.apply_reindex(plan)
+        docs = [
+            doc.path for doc in st.store.discover_documents(year=day.year, month=day.month)
+            if doc.day == day.day or doc.day is None
+        ]
+        default_doc = st.store.document_path(day)
+        if default_doc not in docs:
+            docs.append(default_doc)
+        for document in docs:
+            text, _ = st.store.backend.get_text(document)
+            plan = st.retrieval.prepare_reindex(document, text)
+            with st.store._write_lock:
+                if st.store.closed or (uid and _tenant_deleted(uid)):
+                    return
+                current, _ = st.store.backend.get_text(document)
+                if current != text:
+                    log.info("background reindex skipped: the document changed while it was being embedded")
+                    continue
+                st.retrieval.apply_reindex(plan)
     except Exception as exc:  # noqa: BLE001
         log.warning("background reindex failed: %s", exc)
 

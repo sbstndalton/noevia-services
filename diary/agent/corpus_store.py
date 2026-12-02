@@ -39,9 +39,10 @@ def serialized(fn):
                 return fn(self, *args, **kwargs)
     return call
 
+from dataclasses import dataclass
 from datetime import date, datetime
 from pathlib import Path
-from typing import Callable, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
 
 from . import corpus as fmt
 from . import corpus_write_native as native_write
@@ -58,6 +59,115 @@ class CorpusError(RuntimeError):
 
 
 MONTH_ID_RE = re.compile(r"^\d{4}-(0[1-9]|1[0-2])$")
+EDITOR_FILE_RE = re.compile(r"^([0-9]{4})-([0-9]{2})-([0-9]{2})\.md$", re.ASCII)
+_ISO_DATE_IN_HEADING_RE = re.compile(r"\b([0-9]{4})-([0-9]{2})-([0-9]{2})\b")
+_NAMED_DATE_IN_HEADING_RE = re.compile(
+    r"\b(January|February|March|April|May|June|July|August|September|October|November|December) (\d{1,2}), (\d{4})\b"
+)
+_MONTH_NUM_BY_NAME = {calendar.month_name[i]: i for i in range(1, 13)}
+
+
+@dataclass(frozen=True)
+class CorpusDocument:
+    """A discovered corpus document across editor, daily, or monthly layouts."""
+
+    path: str
+    kind: str  # "editor" | "daily" | "monthly"
+    year: int
+    month: int
+    day: Optional[int]
+    name: str
+
+
+def parse_editor_filename(name: str) -> Optional[date]:
+    """Parse ``YYYY-MM-DD.md`` into a valid calendar date in [2000, 2100], or None."""
+    m = EDITOR_FILE_RE.match(name or "")
+    if not m:
+        return None
+    y, mo, d = int(m.group(1)), int(m.group(2)), int(m.group(3))
+    if y < 2000 or y > 2100 or not (1 <= mo <= 12):
+        return None
+    try:
+        return date(y, mo, d)
+    except ValueError:
+        return None
+
+
+def _heading_date(line: str) -> Optional[date]:
+    """Extract a valid calendar date from a ``# ...`` or ``## ...`` heading line."""
+    if not (line.startswith("# ") or line.startswith("## ")):
+        return None
+    iso = _ISO_DATE_IN_HEADING_RE.search(line)
+    if iso:
+        try:
+            return date(int(iso.group(1)), int(iso.group(2)), int(iso.group(3)))
+        except ValueError:
+            return None
+    named = _NAMED_DATE_IN_HEADING_RE.search(line)
+    if named:
+        mo = _MONTH_NUM_BY_NAME.get(named.group(1))
+        if mo:
+            try:
+                return date(int(named.group(3)), mo, int(named.group(2)))
+            except ValueError:
+                return None
+    return None
+
+
+def _ensure_editor_heading(text: str, day: date) -> str:
+    """Synthesize ``# YYYY-MM-DD`` when an editor file lacks a date heading for ``splitDays()``."""
+    stripped = text.strip()
+    if not stripped:
+        return ""
+    first_line = stripped.splitlines()[0].strip()
+    if _heading_date(first_line) == day:
+        return stripped
+    return f"# {day.isoformat()}\n\n{stripped}"
+
+
+def _strip_day_heading(text: str) -> str:
+    """Strip a single leading day heading line so identical entries across layouts dedup."""
+    stripped = text.strip()
+    if not stripped:
+        return ""
+    lines = stripped.splitlines()
+    if _heading_date(lines[0].strip()) is not None:
+        return "\n".join(lines[1:]).strip()
+    return stripped
+
+
+def _dedup_key(text: str) -> str:
+    return _strip_day_heading(text)
+
+
+def _split_month_days(text: str, year: int, month: int) -> Tuple[str, Dict[int, List[str]]]:
+    """Split a monthly document into (preamble, {day_number: [block, ...]}) by day headings."""
+    preamble_lines: List[str] = []
+    by_day: Dict[int, List[str]] = {}
+    current_day: Optional[int] = None
+    buf: List[str] = []
+
+    def flush() -> None:
+        nonlocal buf
+        block = "\n".join(buf).strip()
+        buf = []
+        if not block:
+            return
+        if current_day is None:
+            preamble_lines.append(block)
+        else:
+            by_day.setdefault(current_day, []).append(block)
+
+    for raw in text.splitlines():
+        hd = _heading_date(raw.strip())
+        if hd is not None and hd.year == year and hd.month == month:
+            flush()
+            current_day = hd.day
+            buf.append(raw)
+        else:
+            buf.append(raw)
+    flush()
+    return "\n\n".join(preamble_lines).strip(), by_day
 
 
 class EditConflict(CorpusError):
@@ -207,6 +317,9 @@ class CorpusStore:
             self.daily_filename(day),
         )
 
+    def editor_path(self, day: date) -> str:
+        return self._join(self.entries_prefix, f"{day.isoformat()}.md")
+
     def document_path(self, day: date) -> str:
         return self.daily_path(day) if self.entry_layout == "daily" else self.month_path(day)
 
@@ -227,46 +340,254 @@ class CorpusStore:
 
     # ---------------- month browsing (read-only) ----------------
 
-    def read_month_text(self, year: int, month: int, include_xids: bool = False) -> str:
-        """A whole month file's text for display.
+    def _month_template_regex(self) -> re.Pattern:
+        template = self.month_file_template
+        pattern = re.escape(template)
+        pattern = pattern.replace(re.escape("{year}"), r"(?P<year>[0-9]{4})")
+        pattern = pattern.replace(re.escape("{month02}"), r"(?P<month02>[0-9]{2})")
+        pattern = pattern.replace(re.escape("{month}"), r"(?P<month>[0-9]{1,2})")
+        pattern = pattern.replace(re.escape("{month_name}"), rf"(?P<month_name>{month_name_pattern()})")
+        return re.compile(f"^{pattern}$", re.ASCII)
 
-        xid markers are stripped unless include_xids is set (the diary UI asks
-        for them so each rendered exchange can offer an edit affordance keyed
-        by xid; every other caller gets clean display text). Empty string when
-        the month has no file yet (or the read fails — display-only read, same
-        degradation policy as get_day_text).
-        """
-        if self.entry_layout == "monthly":
-            try:
-                month_text, _ = self.read_month(date(year, month, 1))
-            except Exception as exc:  # noqa: BLE001
-                log.warning("month-text read failed (degrading to empty): %s", exc)
-                return ""
-            if not month_text:
-                return ""
-            return month_text if include_xids else fmt.strip_markers(month_text)
-
-        parts: List[str] = []
-        month_dir = self._join(self.entries_prefix, str(year), date(year, month, 1).strftime("%B"))
+    def _parse_month_filename(self, name: str, rx: re.Pattern) -> Optional[Tuple[int, int]]:
+        if name == self.index_file:
+            return None
+        m = rx.match(name)
+        if not m:
+            return None
+        gd = m.groupdict()
         try:
-            entries = self.backend.list_dir(month_dir)
-            expected = re.compile(rf"^{calendar.month_name[month]} (\d{{1,2}}), {year}\.md$")
-            dated = []
-            for entry in entries:
-                match = expected.match(entry.get("name") or "")
-                if entry.get("is_dir") or not match:
-                    continue
-                day_number = int(match.group(1))
-                if 1 <= day_number <= calendar.monthrange(year, month)[1]:
-                    dated.append((day_number, entry.get("path") or self.daily_path(date(year, month, day_number))))
-            texts = self._read_many([path for _, path in sorted(dated)])
-            for text in texts:
-                if isinstance(text, Exception):
-                    raise text
-                if text:
-                    parts.append((text if include_xids else fmt.strip_markers(text)).strip())
+            year = int(gd["year"])
+            if gd.get("month_name"):
+                month = next(
+                    (i for i, mn in enumerate(calendar.month_name) if mn.lower() == gd["month_name"].lower()),
+                    None,
+                )
+                if month is None:
+                    return None
+            elif gd.get("month02"):
+                month = int(gd["month02"])
+            elif gd.get("month"):
+                month = int(gd["month"])
+            else:
+                month = 1  # lone {year} template
+        except (TypeError, ValueError):
+            return None
+        if not (1 <= month <= 12) or year < 2000 or year > 2100:
+            return None
+        return year, month
+
+    def discover_documents(
+        self,
+        year: Optional[int] = None,
+        month: Optional[int] = None,
+        errors: Optional[list] = None,
+    ) -> List[CorpusDocument]:
+        """Single discovery path for all corpus documents across editor, daily, and monthly layouts."""
+        docs: List[CorpusDocument] = []
+        target_ym = (year, month) if (year is not None and month is not None) else None
+
+        # 1. Entries/ root: editor files (Entries/YYYY-MM-DD.md) and daily year subdirs.
+        entries_root = self._join(self.entries_prefix)
+        entries_items: list = []
+        try:
+            entries_items = self.backend.list_dir(entries_root)
         except Exception as exc:  # noqa: BLE001
-            log.warning("daily month read failed (degrading to partial/empty): %s", exc)
+            log.debug("entries dir listing skipped for %s: %s", entries_root, exc)
+            if errors is not None:
+                errors.append(exc)
+
+        for item in entries_items:
+            if item.get("is_dir"):
+                continue
+            name = item.get("name") or ""
+            d = parse_editor_filename(name)
+            if d is None:
+                continue
+            if target_ym is not None and (d.year, d.month) != target_ym:
+                continue
+            docs.append(CorpusDocument(
+                path=item.get("path") or self.editor_path(d),
+                kind="editor",
+                year=d.year,
+                month=d.month,
+                day=d.day,
+                name=name,
+            ))
+
+        # 2. Daily layout: Entries/YYYY/MonthName/MonthName D, YYYY.md
+        if target_ym is not None:
+            y, m = target_ym
+            month_name = date(y, m, 1).strftime("%B")
+            month_dir = self._join(self.entries_prefix, str(y), month_name)
+            daily_rx = re.compile(rf"^{re.escape(month_name)} (\d{{1,2}}), {y}\.md$")
+            try:
+                for item in self.backend.list_dir(month_dir):
+                    name = item.get("name") or ""
+                    match = daily_rx.match(name)
+                    if item.get("is_dir") or not match:
+                        continue
+                    day_num = int(match.group(1))
+                    if 1 <= day_num <= calendar.monthrange(y, m)[1]:
+                        d = date(y, m, day_num)
+                        docs.append(CorpusDocument(
+                            path=item.get("path") or self.daily_path(d),
+                            kind="daily",
+                            year=y,
+                            month=m,
+                            day=day_num,
+                            name=name,
+                        ))
+            except Exception as exc:  # noqa: BLE001
+                log.debug("daily month dir listing skipped for %s: %s", month_dir, exc)
+                if errors is not None:
+                    errors.append(exc)
+        else:
+            for year_entry in entries_items:
+                y_name = year_entry.get("name") or ""
+                if not year_entry.get("is_dir") or not re.fullmatch(r"\d{4}", y_name):
+                    continue
+                y = int(y_name)
+                if y < 2000 or y > 2100:
+                    continue
+                try:
+                    month_entries = self.backend.list_dir(year_entry.get("path") or self._join(self.entries_prefix, y_name))
+                except Exception as exc:  # noqa: BLE001
+                    log.debug("daily year dir listing skipped for %s: %s", y_name, exc)
+                    if errors is not None:
+                        errors.append(exc)
+                    continue
+                for month_entry in month_entries:
+                    m_name = month_entry.get("name") or ""
+                    if not month_entry.get("is_dir") or m_name not in calendar.month_name:
+                        continue
+                    m = list(calendar.month_name).index(m_name)
+                    month_dir = month_entry.get("path") or self._join(self.entries_prefix, y_name, m_name)
+                    daily_rx = re.compile(rf"^{re.escape(m_name)} (\d{{1,2}}), {y}\.md$")
+                    try:
+                        for item in self.backend.list_dir(month_dir):
+                            name = item.get("name") or ""
+                            match = daily_rx.match(name)
+                            if item.get("is_dir") or not match:
+                                continue
+                            day_num = int(match.group(1))
+                            if 1 <= day_num <= calendar.monthrange(y, m)[1]:
+                                d = date(y, m, day_num)
+                                docs.append(CorpusDocument(
+                                    path=item.get("path") or self.daily_path(d),
+                                    kind="daily",
+                                    year=y,
+                                    month=m,
+                                    day=day_num,
+                                    name=name,
+                                ))
+                    except Exception as exc:  # noqa: BLE001
+                        log.debug("daily month dir listing skipped for %s: %s", month_dir, exc)
+                        if errors is not None:
+                            errors.append(exc)
+
+        # 3. Monthly layout: monthly_prefix/<month_file_template>
+        rx = self._month_template_regex()
+        try:
+            monthly_entries = self.backend.list_dir(self._join(self.monthly_prefix))
+        except Exception as exc:  # noqa: BLE001
+            log.warning("month listing failed (degrading to empty): %s", exc)
+            if errors is not None:
+                errors.append(exc)
+            monthly_entries = []
+        seen_monthly_paths = set()
+        for entry in monthly_entries:
+            if entry.get("is_dir"):
+                continue
+            name = entry.get("name") or ""
+            ym = self._parse_month_filename(name, rx)
+            if ym is None:
+                continue
+            if target_ym is not None and ym != target_ym:
+                continue
+            y, m = ym
+            m_path = entry.get("path") or self.month_path(date(y, m, 1))
+            seen_monthly_paths.add(m_path)
+            docs.append(CorpusDocument(
+                path=m_path,
+                kind="monthly",
+                year=y,
+                month=m,
+                day=None,
+                name=name,
+            ))
+        if target_ym is not None and self.entry_layout == "monthly":
+            y, m = target_ym
+            first = date(y, m, 1)
+            default_month_path = self.month_path(first)
+            if default_month_path not in seen_monthly_paths:
+                docs.append(CorpusDocument(
+                    path=default_month_path,
+                    kind="monthly",
+                    year=y,
+                    month=m,
+                    day=None,
+                    name=self.month_filename(first),
+                ))
+
+        kind_order = {"editor": 0, "daily": 1, "monthly": 2}
+        docs.sort(key=lambda doc: (doc.year, doc.month, doc.day or 0, kind_order[doc.kind], doc.path))
+        return docs
+
+    # ---------------- month browsing (read-only) ----------------
+
+    def read_month_text(self, year: int, month: int, include_xids: bool = False) -> str:
+        """A whole month's text for display across editor, daily, and monthly layouts.
+
+        Precedence & dedup rule: never drop content. When the same day exists in
+        more than one layout, identical content (after stripping any leading day
+        heading) is deduplicated keeping the highest-precedence copy (editor >
+        daily > monthly); differing content is included with editor first, then
+        daily, then monthly. Editor files without a date heading get a
+        synthesized ``# YYYY-MM-DD`` heading so the web ``splitDays()`` parses them.
+        """
+        docs = self.discover_documents(year=year, month=month)
+        if not docs:
+            return ""
+        texts = self._read_many([doc.path for doc in docs])
+
+        preamble_parts: List[str] = []
+        kind_order = {"editor": 0, "daily": 1, "monthly": 2}
+        per_day: Dict[int, List[Tuple[int, str]]] = {}
+        try:
+            for doc, raw in zip(docs, texts):
+                if isinstance(raw, Exception):
+                    raise raw
+                if not raw:
+                    continue
+                cleaned = (raw if include_xids else fmt.strip_markers(raw)).strip()
+                if not cleaned:
+                    continue
+                if doc.kind == "editor" and doc.day is not None:
+                    cleaned = _ensure_editor_heading(cleaned, date(year, month, doc.day))
+                    if cleaned:
+                        per_day.setdefault(doc.day, []).append((kind_order["editor"], cleaned))
+                elif doc.kind == "daily" and doc.day is not None:
+                    per_day.setdefault(doc.day, []).append((kind_order["daily"], cleaned))
+                else:
+                    preamble, by_day = _split_month_days(cleaned, year, month)
+                    if preamble:
+                        preamble_parts.append(preamble)
+                    for d_num, blocks in by_day.items():
+                        for block in blocks:
+                            per_day.setdefault(d_num, []).append((kind_order["monthly"], block))
+        except Exception as exc:  # noqa: BLE001
+            log.warning("month read failed (degrading to partial/empty): %s", exc)
+
+        parts: List[str] = list(preamble_parts)
+        for d_num in sorted(per_day):
+            seen_keys = set()
+            for _, block in sorted(per_day[d_num], key=lambda item: item[0]):
+                key = _dedup_key(block)
+                if key in seen_keys:
+                    continue
+                seen_keys.add(key)
+                parts.append(block)
         return "\n\n".join(part for part in parts if part)
 
     def _read_many(self, paths: List[str]) -> list:
@@ -291,100 +612,25 @@ class CorpusStore:
             return list(pool.map(one, paths))
 
     def list_months(self) -> List[dict]:
-        """Months that actually have a corpus file, oldest first.
-
-        Walks the monthly dir via PROPFIND and matches filenames against the
-        configured month_file_template ({year}, {month02}, {month_name} are
-        recognized). Non-matching files and subdirectories are ignored.
-        """
-        if self.entry_layout == "daily":
-            return self._list_daily_months()
-
-        template = self.month_file_template
-        # Build a regex from the template: literal text around named fields.
-        pattern = re.escape(template)
-        pattern = pattern.replace(re.escape("{year}"), r"(?P<year>[0-9]{4})")
-        pattern = pattern.replace(re.escape("{month02}"), r"(?P<month02>[0-9]{2})")
-        pattern = pattern.replace(re.escape("{month}"), r"(?P<month>[0-9]{1,2})")
-        pattern = pattern.replace(re.escape("{month_name}"), rf"(?P<month_name>{month_name_pattern()})")
-        pattern = f"^{pattern}$"
-        rx = re.compile(pattern, re.ASCII)
-
-        months: List[dict] = []
-        seen = set()
-        try:
-            entries = self.backend.list_dir(self._join(self.monthly_prefix))
-        except Exception as exc:  # noqa: BLE001
-            log.warning("month listing failed (degrading to empty): %s", exc)
-            return []
-        for entry in entries:
-            if entry.get("is_dir"):
-                continue
-            name = entry.get("name") or ""
-            if name == self.index_file:
-                continue
-            m = rx.match(name)
-            if not m:
-                continue
-            gd = m.groupdict()
-            try:
-                year = int(gd["year"])
-                if gd.get("month_name"):
-                    month = next(
-                        (i for i, mn in enumerate(calendar.month_name) if mn.lower() == gd["month_name"].lower()),
-                        None,
-                    )
-                    if month is None:
-                        continue
-                elif gd.get("month02"):
-                    month = int(gd["month02"])
-                elif gd.get("month"):
-                    month = int(gd["month"])
+        """Months that actually have a corpus file (editor, daily, or monthly), oldest first."""
+        by_ym: Dict[Tuple[int, int], dict] = {}
+        for doc in self.discover_documents():
+            key = (doc.year, doc.month)
+            if key not in by_ym:
+                if doc.kind == "monthly":
+                    file_ref = doc.name
+                elif doc.kind == "daily":
+                    file_ref = self._join(self.entries_prefix, str(doc.year), date(doc.year, doc.month, 1).strftime("%B"))
                 else:
-                    month = 1  # lone {year} template
-            except (TypeError, ValueError):
-                continue
-            if not (1 <= month <= 12) or year < 2000 or year > 2100:
-                continue
-            key = (year, month)
-            if key in seen:
-                continue
-            seen.add(key)
-            label = date(year, month, 1).strftime("%B %Y")
-            months.append({"id": f"{year:04d}-{month:02d}", "label": label, "file": name})
-        months.sort(key=lambda x: x["id"])
-        return months
-
-    def _list_daily_months(self) -> List[dict]:
-        months: List[dict] = []
-        try:
-            years = self.backend.list_dir(self._join(self.entries_prefix))
-            for year_entry in years:
-                name = year_entry.get("name") or ""
-                if not year_entry.get("is_dir") or not re.fullmatch(r"\d{4}", name):
-                    continue
-                year = int(name)
-                if year < 2000 or year > 2100:
-                    continue
-                for month_entry in self.backend.list_dir(year_entry.get("path") or self._join(self.entries_prefix, name)):
-                    month_name = month_entry.get("name") or ""
-                    if not month_entry.get("is_dir") or month_name not in calendar.month_name:
-                        continue
-                    month = list(calendar.month_name).index(month_name)
-                    month_path = month_entry.get("path") or self._join(self.entries_prefix, name, month_name)
-                    daily_rx = re.compile(rf"^{month_name} \d{{1,2}}, {year}\.md$")
-                    if not any(not item.get("is_dir") and daily_rx.match(item.get("name") or "") for item in self.backend.list_dir(month_path)):
-                        continue
-                    months.append({
-                        "id": f"{year:04d}-{month:02d}",
-                        "label": date(year, month, 1).strftime("%B %Y"),
-                        "file": month_path,
-                    })
-        except Exception as exc:  # noqa: BLE001
-            log.warning("daily month listing failed (degrading to empty): %s", exc)
-            return []
-        months.sort(key=lambda item: item["id"])
-        return months
+                    file_ref = doc.path
+                by_ym[key] = {
+                    "id": f"{doc.year:04d}-{doc.month:02d}",
+                    "label": date(doc.year, doc.month, 1).strftime("%B %Y"),
+                    "file": file_ref,
+                }
+            elif doc.kind == "monthly":
+                by_ym[key]["file"] = doc.name
+        return [by_ym[k] for k in sorted(by_ym)]
 
     # ---------------- guarded remote writes ----------------
 
@@ -585,29 +831,8 @@ class CorpusStore:
     ) -> List[Tuple[str, date]]:
         """(document path, owning day) pairs for a YYYY-MM month id."""
         year, mon = int(month_id[:4]), int(month_id[5:7])
-        first = date(year, mon, 1)
-        if self.entry_layout == "monthly":
-            return [(self.month_path(first), first)]
-        month_dir = self._join(self.entries_prefix, str(year), first.strftime("%B"))
-        try:
-            entries = self.backend.list_dir(month_dir)
-        except Exception as exc:  # noqa: BLE001
-            log.warning("edit discovery: month dir listing failed for %s: %s", month_dir, exc)
-            if errors is not None:
-                errors.append(exc)
-            return []
-        expected = re.compile(rf"^{re.escape(first.strftime('%B'))} (\d{{1,2}}), {year}\.md$")
-        docs = []
-        for e in entries:
-            name = e.get("name") or ""
-            m = expected.match(name)
-            if e.get("is_dir") or not m:
-                continue
-            day_num = int(m.group(1))
-            if 1 <= day_num <= calendar.monthrange(year, mon)[1]:
-                d = date(year, mon, day_num)
-                docs.append((self.daily_path(d), d))
-        return sorted(docs, key=lambda pair: pair[1])
+        discovered = self.discover_documents(year=year, month=mon, errors=errors)
+        return [(doc.path, date(doc.year, doc.month, doc.day or 1)) for doc in discovered]
 
     def _find_document_with_xid(
         self, xid: str, month: Optional[str] = None, errors: Optional[list] = None
@@ -874,48 +1099,77 @@ class CorpusStore:
     # ---------------- context helpers ----------------
 
     def get_day_text(self, day: date, max_chars: Optional[int] = None, include_markers: bool = False) -> str:
-        """The current day's log section for the model context (markers stripped).
+        """The current day's log section across editor, daily, and monthly layouts.
 
         With include_markers=True the hidden xid markers are kept so the UI can
         key edit affordances to specific exchanges — never used for model context,
         which must stay free of markers.
-
-        If over max_chars, the earliest exchanges are dropped (recency matters most
-        within a day); a truncation notice is prepended. Read failures (e.g. WebDAV
-        misconfigured or Nextcloud briefly down) degrade to empty context — the chat
-        keeps working; WRITES never degrade and will surface errors loudly.
         """
-        try:
-            month_text, _ = self.read_month(day)
-        except Exception as exc:  # noqa: BLE001
-            log.warning("day-text read failed (degrading to empty): %s", exc)
-            return ""
         from .corpus_parse import parse
-        parsed = parse(month_text)
-        if not month_text:
+
+        kind_order = {"editor": 0, "daily": 1, "monthly": 2}
+        docs = sorted(
+            (
+                doc for doc in self.discover_documents(year=day.year, month=day.month)
+                if doc.day == day.day or doc.day is None
+            ),
+            key=lambda doc: (kind_order[doc.kind], doc.path),
+        )
+        if not docs:
             return ""
+        texts = self._read_many([doc.path for doc in docs])
         header = fmt.canonical_day_header(day)
-        for d in parsed.days:
-            if d.header == header:
-                parts = [d.header, ""]
-                for sub in d.subsections:
-                    parts.append(f"### {sub.header}")
-                    parts.append("")
-                    for ex in sub.exchanges:
-                        if ex.me:
-                            parts.append(f"**Me:** {ex.me}")
-                            parts.append("")
-                        if ex.claude:
-                            parts.append(f"**Assistant:** {ex.claude}")
-                            parts.append("")
-                        if include_markers and ex.xid:
-                            parts.append(f"<!-- xid:{ex.xid} -->")
-                            parts.append("")
-                text = "\n".join(parts).strip()
-                if max_chars and len(text) > max_chars:
-                    text = "(earlier exchanges today truncated)\n…" + text[-max_chars:]
-                return text
-        return ""
+        sections: List[str] = []
+        seen_keys = set()
+        parsed_any = False
+
+        for doc, raw in zip(docs, texts):
+            if isinstance(raw, Exception):
+                log.warning("day-text read failed (degrading to partial/empty): %s", raw)
+                continue
+            if not raw:
+                continue
+            parsed_any = True
+            parsed = parse(raw)
+            matched_canonical = False
+            for d in parsed.days:
+                if d.header == header:
+                    matched_canonical = True
+                    parts = [d.header, ""]
+                    for sub in d.subsections:
+                        parts.append(f"### {sub.header}")
+                        parts.append("")
+                        for ex in sub.exchanges:
+                            if ex.me:
+                                parts.append(f"**Me:** {ex.me}")
+                                parts.append("")
+                            if ex.claude:
+                                parts.append(f"**Assistant:** {ex.claude}")
+                                parts.append("")
+                            if include_markers and ex.xid:
+                                parts.append(f"<!-- xid:{ex.xid} -->")
+                                parts.append("")
+                    rendered = "\n".join(parts).strip()
+                    key = _dedup_key(rendered)
+                    if rendered and key not in seen_keys:
+                        seen_keys.add(key)
+                        sections.append(rendered)
+            if not matched_canonical and doc.kind == "editor":
+                cleaned = (raw if include_markers else fmt.strip_markers(raw)).strip()
+                rendered = _ensure_editor_heading(cleaned, day)
+                key = _dedup_key(rendered)
+                if rendered and key not in seen_keys:
+                    seen_keys.add(key)
+                    sections.append(rendered)
+
+        if not parsed_any:
+            # Like main: an empty day still probes the parser so a broken parser
+            # raises ParseUnavailable instead of looking like an empty day.
+            parse("")
+        text = "\n\n".join(sections).strip()
+        if max_chars and len(text) > max_chars:
+            text = "(earlier exchanges today truncated)\n…" + text[-max_chars:]
+        return text
 
     def get_standing_sections_text(self, max_chars: Optional[int] = None) -> str:
         if not self.index_enabled:
