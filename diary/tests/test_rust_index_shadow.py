@@ -62,7 +62,7 @@ def rust_plan(document, vector=(0.25, 0.5), pending=False, **over):
 
 
 def state(order, backend=None):
-    def prepare(document, text):
+    def prepare(document, text, embed=True):
         order.append(("prepare", document))
         return py_plan(document)
 

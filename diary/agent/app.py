@@ -571,20 +571,42 @@ def _recover_state(state: "AppState") -> None:
     # noevia-services#256: the re-index waits on the embedding model (minutes while a chat holds the
     # engine), so it runs after recovery, off the request path: this tenant's reads are served as soon
     # as the journal is replayed, and its writes are held only while each plan is applied.
-    state.reindexing = threading.Thread(target=_reindex_recovered, args=(state,), daemon=True,
-                                        name="diary-recovery-reindex")
+    # One pass per state at a time: a recovery during a pass asks it to run once more instead of
+    # starting a second thread that would ask the busy engine for the same embeddings.
+    with state.__dict__.setdefault("reindex_lock", threading.Lock()):
+        if getattr(state, "reindex_running", False):
+            state.reindex_again = True
+            return
+        state.reindex_running = True
+        state.reindexing = threading.Thread(target=_reindex_recovered, args=(state,), daemon=True,
+                                            name="diary-recovery-reindex")
     state.reindexing.start()
 
 
 def _reindex_recovered(st: "AppState") -> None:
-    """Recovery's re-index (journal replays, the import outbox, a sweep), in the background."""
+    """Recovery's re-index (journal replays, the import outbox, a sweep), in the background; again
+    while a recovery asked for it during the pass (reindex_again)."""
+    lock = st.reindex_lock
+    while True:
+        with lock:
+            st.reindex_again = False
+            if _store_gone(st):
+                st.reindex_running = False
+                return
+        try:
+            _reindex_dirty(st)
+        except Exception as exc:  # noqa: BLE001: the documents stay dirty for the next pass
+            log.warning("recovery reindex pending: %s", exc)
+        with lock:
+            if not st.reindex_again:
+                st.reindex_running = False
+                return
+
+
+def _store_gone(st) -> bool:
+    """The state was closed (evicted, shut down) or its tenant deleted: a re-index stops."""
     uid = getattr(st, "tenant_id", None)
-    if getattr(st.store, "closed", False) or (uid and _tenant_deleted(uid)):
-        return
-    try:
-        _reindex_dirty(st)
-    except Exception as exc:  # noqa: BLE001: the documents stay dirty for the next pass
-        log.warning("recovery reindex pending: %s", exc)
+    return bool(getattr(st.store, "closed", False) or (uid and _tenant_deleted(uid)))
 
 
 def _build_tenant_state_locked(request, user_id, state_key, storage_header, managed, is_managed, volume):
@@ -1269,7 +1291,10 @@ def _reindex_dirty(st: AppState) -> None:
     """Re-index the dirty documents. Each one is embedded WITHOUT the store write lock (the embedding
     model may be busy for minutes) and applied under it only if the document still holds the text
     that was embedded, as _reindex_today does (noevia-services#256). A document that changed
-    meanwhile stays dirty: the write that changed it marked it, and its own re-index applies it."""
+    meanwhile stays dirty: the write that changed it marked it, and its own re-index applies it.
+    A first pass applies the documents that need no new embedding (their chunks are all indexed
+    already), so one document waiting on the engine does not keep the others out of search. A pass
+    stops when the state is closed or its tenant deleted."""
     with st.store._write_lock:
         from .workspace_import import drain_index_outbox
         drain_index_outbox(st.store.backend, st.journal)
@@ -1281,23 +1306,32 @@ def _reindex_dirty(st: AppState) -> None:
         # R9 (DIARY_RUST_INDEX=shadow; off by default: None): the Rust process's plans for these
         # documents, compared with the plan Python applies.
         shadow = rust_index.shadow(st, getattr(st, "tenant_id", None), documents)
-    for document in documents:
-        try:
-            text, _ = st.store.backend.get_text(document)
-            plan = st.retrieval.prepare_reindex(document, text)
-            # Serialize against writes; never acknowledge a newer invalidation accidentally.
-            with st.store._write_lock:
-                current, _ = st.store.backend.get_text(document)
-                if current != text:
-                    log.info("edit reindex deferred: the document changed while it was being embedded")
+    needs_engine = []
+    for embed, batch in ((False, documents), (True, needs_engine)):
+        for document in batch:
+            if _store_gone(st):
+                return
+            try:
+                text, _ = st.store.backend.get_text(document)
+                plan = st.retrieval.prepare_reindex(document, text, embed=embed)
+                if plan is None:  # a chunk needs a new embedding: the second pass
+                    needs_engine.append(document)
                     continue
-                if shadow is not None:
-                    shadow.compare(document, plan)
-                st.retrieval.apply_reindex(plan)
-                if not getattr(st.retrieval, "pending_embeddings", False):
-                    st.journal.clear_dirty(document)
-        except Exception as exc:
-            log.warning("edit reindex pending: %s", exc)
+                # Serialize against writes; never acknowledge a newer invalidation accidentally.
+                with st.store._write_lock:
+                    if _store_gone(st):
+                        return
+                    current, _ = st.store.backend.get_text(document)
+                    if current != text:
+                        log.info("edit reindex deferred: the document changed while it was being embedded")
+                        continue
+                    if shadow is not None:
+                        shadow.compare(document, plan)
+                    st.retrieval.apply_reindex(plan)
+                    if not getattr(st.retrieval, "pending_embeddings", False):
+                        st.journal.clear_dirty(document)
+            except Exception as exc:
+                log.warning("edit reindex pending: %s", exc)
 
 
 def _reindex_today(st: AppState, day) -> None:

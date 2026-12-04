@@ -442,7 +442,7 @@ def test_http_real_uncertain_commit_and_later_recovery_exactly_once(volume, bund
         marked.append(path)
         return original_mark(path)
     monkeypatch.setattr(state.journal, 'mark_dirty', mark)
-    monkeypatch.setattr(state.retrieval, 'prepare_reindex', lambda path, text: path)
+    monkeypatch.setattr(state.retrieval, 'prepare_reindex', lambda path, text, embed=True: path)
     monkeypatch.setattr(state.retrieval, 'apply_reindex', indexed.append)
     monkeypatch.setattr(state.retrieval, 'pending_embeddings', False, raising=False)
     monkeypatch.setattr(imports, 'drain_index_outbox', original_drain)

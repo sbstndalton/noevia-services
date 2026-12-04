@@ -962,7 +962,7 @@ def test_evict_deleted_tenant_closes_state_sessions_backup_and_blocks_background
         llm_aux=DummyClose("llm_aux"),
         retrieval=types.SimpleNamespace(
             close=lambda: closed.__setitem__("retrieval", closed["retrieval"] + 1),
-            prepare_reindex=lambda _doc, _txt: "plan",
+            prepare_reindex=lambda _doc, _txt, embed=True: "plan",
             apply_reindex=lambda plan: applied.append(plan),
         ),
         journal=DummyClose("journal"),
