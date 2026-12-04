@@ -74,3 +74,16 @@ def _native_entity_fixture_vec_loading(request):
             yield
     else:
         yield
+
+
+@pytest.fixture(autouse=True)
+def _recovery_reindex_ends_with_its_test():
+    """services#256: recovery re-indexes in a background daemon thread. A pass a test started must not
+    run on into the next test, where it would call that test's patches (time.sleep, the embedder).
+    Torn down after the test's own fixtures, which close their states, so a pass stops at its next
+    document step."""
+    yield
+    import threading
+    for thread in threading.enumerate():
+        if thread.name == 'diary-recovery-reindex' and thread.is_alive():
+            thread.join(60)
