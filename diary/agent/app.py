@@ -527,7 +527,8 @@ def _tenant_state(request: Request, *, recover=True) -> AppState:
 
 
 def _recover_state(state: "AppState") -> None:
-    """Replay the journal + reindex once per state, OUTSIDE _tenant_lock.
+    """Replay the journal once per state, OUTSIDE _tenant_lock, then start the re-index in the
+    background (_reindex_recovered).
 
     Recovery does remote I/O; holding the global lock here let one unreachable
     WebDAV/S3 tenant stall every tenant. The per-state lock makes concurrent
@@ -563,8 +564,27 @@ def _recover_state(state: "AppState") -> None:
                 state.journal.mark_dirty(document)
             state.dirty_on_recover = False
         state.store.apply_pending()
-        _reindex_dirty(state)
+        with state.store._write_lock:
+            from .workspace_import import drain_index_outbox
+            drain_index_outbox(state.store.backend, state.journal)  # durable dirty marks, no embedding
         state.recovered = True
+    # noevia-services#256: the re-index waits on the embedding model (minutes while a chat holds the
+    # engine), so it runs after recovery, off the request path: this tenant's reads are served as soon
+    # as the journal is replayed, and its writes are held only while each plan is applied.
+    state.reindexing = threading.Thread(target=_reindex_recovered, args=(state,), daemon=True,
+                                        name="diary-recovery-reindex")
+    state.reindexing.start()
+
+
+def _reindex_recovered(st: "AppState") -> None:
+    """Recovery's re-index (journal replays, the import outbox, a sweep), in the background."""
+    uid = getattr(st, "tenant_id", None)
+    if getattr(st.store, "closed", False) or (uid and _tenant_deleted(uid)):
+        return
+    try:
+        _reindex_dirty(st)
+    except Exception as exc:  # noqa: BLE001: the documents stay dirty for the next pass
+        log.warning("recovery reindex pending: %s", exc)
 
 
 def _build_tenant_state_locked(request, user_id, state_key, storage_header, managed, is_managed, volume):
@@ -1246,7 +1266,10 @@ def _run_exchange(st: AppState, message: str, session_id: str, tenant_id: str = 
 
 
 def _reindex_dirty(st: AppState) -> None:
-    # Serialize against writes; never acknowledge a newer invalidation accidentally.
+    """Re-index the dirty documents. Each one is embedded WITHOUT the store write lock (the embedding
+    model may be busy for minutes) and applied under it only if the document still holds the text
+    that was embedded, as _reindex_today does (noevia-services#256). A document that changed
+    meanwhile stays dirty: the write that changed it marked it, and its own re-index applies it."""
     with st.store._write_lock:
         from .workspace_import import drain_index_outbox
         drain_index_outbox(st.store.backend, st.journal)
@@ -1256,21 +1279,25 @@ def _reindex_dirty(st: AppState) -> None:
             return
         documents = st.journal.dirty_documents()
         # R9 (DIARY_RUST_INDEX=shadow; off by default: None): the Rust process's plans for these
-        # documents, compared with the plan Python applies (reindex_file is prepare + apply).
+        # documents, compared with the plan Python applies.
         shadow = rust_index.shadow(st, getattr(st, "tenant_id", None), documents)
-        for document in documents:
-            try:
-                text, _ = st.store.backend.get_text(document)
-                if shadow is None:
-                    st.retrieval.reindex_file(document, text)
-                else:
-                    plan = st.retrieval.prepare_reindex(document, text)
+    for document in documents:
+        try:
+            text, _ = st.store.backend.get_text(document)
+            plan = st.retrieval.prepare_reindex(document, text)
+            # Serialize against writes; never acknowledge a newer invalidation accidentally.
+            with st.store._write_lock:
+                current, _ = st.store.backend.get_text(document)
+                if current != text:
+                    log.info("edit reindex deferred: the document changed while it was being embedded")
+                    continue
+                if shadow is not None:
                     shadow.compare(document, plan)
-                    st.retrieval.apply_reindex(plan)
+                st.retrieval.apply_reindex(plan)
                 if not getattr(st.retrieval, "pending_embeddings", False):
                     st.journal.clear_dirty(document)
-            except Exception as exc:
-                log.warning("edit reindex pending: %s", exc)
+        except Exception as exc:
+            log.warning("edit reindex pending: %s", exc)
 
 
 def _reindex_today(st: AppState, day) -> None:
@@ -2193,6 +2220,7 @@ READ_ENTRY_POINTS = {
 # "module:target" of every threading.Thread / threading.Timer in agent/*.py.
 BACKGROUND_ENTRY_POINTS = {
     "app:_reindex_today": "store",
+    "app:_reindex_recovered": "store (_reindex_dirty: drain and apply under it, embedding without it)",
     "app:_model_startup_check": "no tenant writes (model listing)",
     "app:_start_embedding": "starts EmbeddingMigration: hold per index file",
     "embedding_migration:self._run": "hold per index file (_fill, _drop_everywhere)",

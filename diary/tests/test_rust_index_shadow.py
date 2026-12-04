@@ -72,7 +72,7 @@ def state(order, backend=None):
 
     config = SimpleNamespace(get=lambda: {"active": TARGET.to_json()})
     retrieval = SimpleNamespace(embedding=SimpleNamespace(config=config), prepare_reindex=prepare, apply_reindex=apply,
-                                reindex_file=lambda d, t: order.append(("reindex_file", d)), pending_embeddings=False)
+                                pending_embeddings=False)
     store = SimpleNamespace(backend=backend or FakeManaged(TENANT), _write_lock=__import__("threading").RLock())
     cleared = []
     journal = SimpleNamespace(dirty_documents=lambda: [d for d in DOCS if d not in cleared], clear_dirty=cleared.append)
@@ -147,16 +147,16 @@ def test_float_parsing_noise_is_not_a_mismatch():
 ])
 def test_no_complete_reply_changes_nothing(monkeypatch, handler, outcome):
     order, _, st = run(monkeypatch, handler)
-    assert order == [("rust",)] + [("reindex_file", d) for d in DOCS]
+    assert order == [("rust",)] + [step for d in DOCS for step in (("prepare", d), ("apply", d))]
     assert st.cleared == DOCS
     assert rust_index.shadow_stats()[outcome] == 1
 
 
 def test_off_on_and_inapplicable_cases_never_call_it(monkeypatch):
-    for mode, expected in (("", "reindex_file"), ("bogus", "reindex_file")):
+    for mode in ("", "bogus"):
         monkeypatch.setenv("DIARY_RUST_INDEX", mode)
         order, seen, _ = run(monkeypatch, reply())
-        assert seen == [] and [o[0] for o in order] == [expected, expected]
+        assert seen == [] and [o[0] for o in order] == ["prepare", "apply", "prepare", "apply"]
     monkeypatch.setenv("DIARY_RUST_INDEX", "shadow")
     order, seen, _ = run(monkeypatch, reply(), st=state([], backend=MemoryBackend({d: "x" for d in DOCS})))
     assert seen == [] and rust_index.shadow_stats()["skipped"] == 1
