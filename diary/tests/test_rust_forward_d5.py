@@ -430,6 +430,10 @@ def writers(world, monkeypatch):
     real_configure = tenant_writer.configure
     monkeypatch.setattr(tenant_writer, 'configure', lambda _w: None)
     seed(world, client)
+    # services#256: the seeding recoveries' background re-index ends before the writer set applies.
+    for t in threading.enumerate():
+        if t.name == 'diary-recovery-reindex':
+            t.join(20)
     monkeypatch.setattr(tenant_writer, 'configure', real_configure)
     tenant_writer.configure(frozenset({DAILY, MONTHLY}))
     for uid in (DAILY, MONTHLY):

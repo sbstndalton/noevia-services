@@ -355,7 +355,7 @@ class _FakeRetriever:
         type(self).calls.append((file_name, month_text))
         return 0
 
-    def prepare_reindex(self, file_name, month_text):
+    def prepare_reindex(self, file_name, month_text, embed=True):
         return (file_name, month_text)
 
     def apply_reindex(self, plan):

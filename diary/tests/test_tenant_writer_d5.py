@@ -793,6 +793,7 @@ def test_recovery_after_a_lost_write_invalidates_documents_created_since_the_bui
     assert client.get('/api/storage-status', headers=hb).status_code == 200
     st = appmod._tenant_state(plain_request(B))
     assert st.recovered
+    st.reindexing.join(10)  # services#256: the build's own re-index, in the background, is done
     new = 'Entries/2030/January/January 7, 2030.md'
     with tenant_writer.hold(B):  # what the lost child left: the corpus saved, no dirty row
         assert st.managed.put(new, b'## Monday, January 7, 2030\n')[0]
@@ -805,6 +806,7 @@ def test_recovery_after_a_lost_write_invalidates_documents_created_since_the_bui
     appmod._rust_write_uncertain(B)  # what the forwarder's on_uncertain does
     assert not st.recovered
     assert client.get('/api/files', headers=hb).status_code == 200
+    st.reindexing.join(10)  # services#256: recovery re-indexes in the background
     assert st.recovered and new in seen
 
 
@@ -817,6 +819,7 @@ def test_a_parent_served_write_recovers_without_sweeping_every_document(guarded,
     assert client.get('/api/storage-status', headers=hb).status_code == 200
     st = appmod._tenant_state(plain_request(B))
     assert st.recovered
+    st.reindexing.join(10)  # services#256: the build's own re-index, in the background, is done
     marked, other = 'Entries/2030/January/January 8, 2030.md', 'Entries/2030/January/January 9, 2030.md'
     with tenant_writer.hold(B):  # what the parent's native write leaves: the mark, then the corpus
         st.journal.mark_dirty(marked)
@@ -830,6 +833,7 @@ def test_a_parent_served_write_recovers_without_sweeping_every_document(guarded,
     appmod._rust_wrote(B)  # what ParentMiddleware's on_written does
     assert not st.recovered and not getattr(st, 'dirty_on_recover', False)
     assert client.get('/api/files', headers=hb).status_code == 200
+    st.reindexing.join(10)
     assert st.recovered and marked in seen and other not in seen
     # A journal row still pending when the state recovers: its replay here marks nothing, so the
     # recovery sweeps after all.
@@ -839,6 +843,7 @@ def test_a_parent_served_write_recovers_without_sweeping_every_document(guarded,
     monkeypatch.setattr(st.store, 'apply_pending', lambda *a, **k: 0)  # still pending at the sweep
     appmod._rust_wrote(B)
     assert client.get('/api/files', headers=hb).status_code == 200
+    st.reindexing.join(10)
     assert st.recovered and other in seen and st.dirty_on_recover is False
     # A recovery that fails before its check keeps the flag for the next one.
     seen.clear()
@@ -853,6 +858,7 @@ def test_a_parent_served_write_recovers_without_sweeping_every_document(guarded,
     assert st.sweep_if_pending and not st.recovered
     monkeypatch.setattr(st.journal, 'pending_count', real)
     appmod._recover_state(st)
+    st.reindexing.join(10)
     assert st.recovered and not st.sweep_if_pending and other in seen
 
 

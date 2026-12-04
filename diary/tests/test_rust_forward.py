@@ -100,8 +100,11 @@ def world(tmp_path, monkeypatch):
 
 
 def clear_dirty(st):
-    for document in st.journal.dirty_documents():
-        st.journal.clear_dirty(document)
+    # Under the store write lock (the tenant's writer lock), as _reindex_dirty writes: recovery runs
+    # it in the background, outside the recovery's own hold (services#256).
+    with st.store._write_lock:
+        for document in st.journal.dirty_documents():
+            st.journal.clear_dirty(document)
 
 
 def signed(user, method, path, extra=None, query=b'', ts=None):
