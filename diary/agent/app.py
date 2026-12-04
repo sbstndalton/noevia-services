@@ -580,27 +580,41 @@ def _recover_state(state: "AppState") -> None:
         state.reindex_running = True
         state.reindexing = threading.Thread(target=_reindex_recovered, args=(state,), daemon=True,
                                             name="diary-recovery-reindex")
-    state.reindexing.start()
+    try:
+        state.reindexing.start()
+    except Exception as exc:  # noqa: BLE001: no pass now; the documents stay dirty for the next one
+        with state.reindex_lock:
+            state.reindex_running = False
+        log.warning("recovery reindex not started: %s", exc)
 
 
 def _reindex_recovered(st: "AppState") -> None:
     """Recovery's re-index (journal replays, the import outbox, a sweep), in the background; again
-    while a recovery asked for it during the pass (reindex_again)."""
+    while a recovery asked for it during the pass (reindex_again). However the pass ends, the
+    running flag is cleared, so a later recovery starts a new one."""
     lock = st.reindex_lock
-    while True:
-        with lock:
-            st.reindex_again = False
+    ended = False
+    try:
+        while True:
+            with lock:
+                st.reindex_again = False
             if _store_gone(st):
-                st.reindex_running = False
                 return
-        try:
-            _reindex_dirty(st)
-        except Exception as exc:  # noqa: BLE001: the documents stay dirty for the next pass
-            log.warning("recovery reindex pending: %s", exc)
-        with lock:
-            if not st.reindex_again:
+            try:
+                _reindex_dirty(st)
+            except Exception as exc:  # noqa: BLE001: the documents stay dirty for the next pass
+                log.warning("recovery reindex pending: %s", exc)
+            with lock:
+                if not st.reindex_again:
+                    # Cleared in the same hold as the check: a recovery after it starts a new pass.
+                    st.reindex_running, ended = False, True
+                    return
+    except Exception as exc:  # noqa: BLE001: the closed/deleted check failed; the next recovery retries
+        log.warning("recovery reindex stopped: %s", exc)
+    finally:
+        if not ended:
+            with lock:
                 st.reindex_running = False
-                return
 
 
 def _store_gone(st) -> bool:

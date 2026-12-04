@@ -232,3 +232,58 @@ def test_prepare_without_embedding_plans_only_a_fully_indexed_document(tmp_path,
         assert edited != DAY_TEXT and retriever.prepare_reindex("2026-08.md", edited, embed=False) is None
     finally:
         retriever.close()
+
+
+def test_a_stop_check_that_fails_mid_pass_clears_the_running_flag_and_a_later_recovery_starts_a_pass(client, monkeypatch):
+    """Round 2: the closed/deleted check raising inside a pass (here on its second lap) must still
+    clear the running flag; otherwise the tenant never re-indexes again."""
+    engine = Engine(monkeypatch)
+    _recovering_tenant(client, engine, TEA)
+    engine.armed.set()
+    assert client.get("/api/months", headers=HEADERS).status_code == 200
+    state = _state()
+    real_deleted = appmod._tenant_deleted
+    try:
+        assert engine.entered.wait(10), "recovery never reached the embedder"
+        appmod._rust_write_uncertain(B)  # a recovery during the pass: it runs once more
+        assert client.get("/api/months", headers=HEADERS).status_code == 200
+
+        def failing(uid):
+            raise RuntimeError("synthetic tenant registry failure")
+        monkeypatch.setattr(appmod, "_tenant_deleted", failing)
+    finally:
+        engine.release.set()
+    state.reindexing.join(30)
+    assert not state.reindexing.is_alive()
+    assert not state.reindex_running
+    monkeypatch.setattr(appmod, "_tenant_deleted", real_deleted)
+    calls = len(engine.engine_calls)
+    appmod._rust_write_uncertain(B)
+    assert client.get("/api/months", headers=HEADERS).status_code == 200
+    state.reindexing.join(30)
+    assert len(engine.engine_calls) == calls + 1 and not state.reindex_running
+
+
+def test_a_pass_that_cannot_start_clears_the_running_flag(client, monkeypatch):
+    """Round 2: a failed thread start (no thread left) must not leave the tenant marked as running."""
+    engine = Engine(monkeypatch)
+    _recovering_tenant(client, engine, TEA)
+    assert client.get("/api/months", headers=HEADERS).status_code == 200
+    state = _state()
+    state.reindexing.join(30)
+    real_start = threading.Thread.start
+
+    def start(thread):
+        if thread.name == "diary-recovery-reindex":
+            raise RuntimeError("can't start new thread")
+        return real_start(thread)
+    monkeypatch.setattr(threading.Thread, "start", start)
+    appmod._rust_write_uncertain(B)
+    appmod._recover_state(state)  # the read is served; the pass is left for the next recovery
+    assert state.recovered and not state.reindex_running
+    monkeypatch.setattr(threading.Thread, "start", real_start)
+    calls = len(engine.engine_calls)
+    appmod._rust_write_uncertain(B)
+    appmod._recover_state(state)
+    state.reindexing.join(30)
+    assert len(engine.engine_calls) == calls + 1 and not state.reindex_running
